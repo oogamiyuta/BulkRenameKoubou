@@ -4,3 +4,4 @@ selftest-output/
 Installer/Debug/
 Installer/Release/
 *.user
+UpgradeLog*.htm
