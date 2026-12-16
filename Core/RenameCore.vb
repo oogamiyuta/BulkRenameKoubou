@@ -77,7 +77,28 @@ End Class
 Public Class JournalData
     Public Property CreatedAt As String = ""
     Public Property Status As String = ""
+    '''<summary>実行した規則の要約(履歴表示用。旧ジャーナルでは空)。</summary>
+    Public Property Label As String = ""
     Public Property Entries As New List(Of JournalEntry)
+End Class
+
+'''<summary>履歴一覧表示用のジャーナル要約。</summary>
+Public Class JournalInfo
+    Public Property Path As String = ""
+    Public Property CreatedAt As String = ""
+    Public Property Status As String = ""
+    Public Property Label As String = ""
+    Public Property Count As Integer = 0
+    Public ReadOnly Property CanUndo As Boolean
+        Get
+            Return Status = "完了" AndAlso Count > 0
+        End Get
+    End Property
+    Public Overrides Function ToString() As String
+        Dim text = CreatedAt & " / " & Count.ToString(CultureInfo.InvariantCulture) & "件 / " & Status
+        If Label <> "" Then text &= " / " & Label
+        Return text
+    End Function
 End Class
 
 Public Module NameValidation
@@ -109,7 +130,7 @@ Public Module NameValidation
         If newName.Length > 255 Then
             problems.Add("名前が長すぎます(255文字まで)")
         End If
-        Dim head = newName.Split("."c)(0)
+        Dim head = newName.Split("."c)(0).TrimEnd(" "c, "."c)
         If ReservedNames.Contains(head) Then
             problems.Add("Windowsの予約名です: " & head.ToUpperInvariant())
         End If
@@ -151,9 +172,28 @@ Public Module RenameEngine
         Return CreateItems(paths, newNames)
     End Function
 
+    '''<summary>
+    ''' パス依存の変換(メタデータ変数など)を使うプレビュー。
+    ''' pathTransform は (旧パス, 拡張子を除いた名前) を受け取り新しい基礎名を返す。
+    '''</summary>
+    Public Function BuildPreview(paths As IList(Of String), rule As RenameRule,
+                                 dateProvider As Func(Of String, DateTime?),
+                                 pathTransform As Func(Of String, String, String),
+                                 Optional baseTransform As Func(Of String, String) = Nothing) As List(Of RenameItem)
+        If paths Is Nothing Then Throw New ArgumentNullException(NameOf(paths))
+        If rule Is Nothing Then Throw New ArgumentNullException(NameOf(rule))
+        rule.Validate()
+        Dim newNames As New List(Of String)
+        For i = 0 To paths.Count - 1
+            newNames.Add(ComputeNewName(paths(i), rule, i, dateProvider, baseTransform, pathTransform))
+        Next
+        Return CreateItems(paths, newNames)
+    End Function
+
     Public Function ComputeNewName(path As String, rule As RenameRule, index As Integer,
                                    Optional dateProvider As Func(Of String, DateTime?) = Nothing,
-                                   Optional baseTransform As Func(Of String, String) = Nothing) As String
+                                   Optional baseTransform As Func(Of String, String) = Nothing,
+                                   Optional pathTransform As Func(Of String, String, String) = Nothing) As String
         Dim fileName = IO.Path.GetFileName(path)
         Dim ext = IO.Path.GetExtension(fileName)
         Dim baseName = IO.Path.GetFileNameWithoutExtension(fileName)
@@ -163,6 +203,7 @@ Public Module RenameEngine
         End If
 
         Dim name = baseName
+        If pathTransform IsNot Nothing Then name = pathTransform(path, name)
         If baseTransform IsNot Nothing Then name = baseTransform(name)
         If Not String.IsNullOrEmpty(rule.ReplaceFrom) Then
             name = name.Replace(rule.ReplaceFrom, If(rule.ReplaceTo, ""))
@@ -205,7 +246,11 @@ Public Module RenameEngine
             items.Add(New RenameItem With {.OldPath = paths(i), .NewName = If(newNames(i), "")})
         Next
 
-        Dim sourceSet As New HashSet(Of String)(paths, StringComparer.OrdinalIgnoreCase)
+        Dim sourceSet As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        Dim duplicateSources As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each p In paths
+            If Not sourceSet.Add(p) Then duplicateSources.Add(p)
+        Next
         Dim newPathCounts As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
         For Each item In items
             If Not String.IsNullOrEmpty(item.NewName) Then
@@ -216,6 +261,9 @@ Public Module RenameEngine
 
         For Each item In items
             Dim problems = NameValidation.ValidateNewName(item.NewName)
+            If duplicateSources.Contains(item.OldPath) Then
+                problems.Add("対象ファイルが重複しています")
+            End If
             If problems.Count = 0 Then
                 If newPathCounts(item.NewPath) > 1 Then
                     problems.Add("変更後の名前が重複しています")
@@ -248,11 +296,21 @@ Public Module RenameEngine
     ''' プレビューを実行する。ジャーナルを記録し、Undoで戻せる。
     ''' エラー項目がある場合は何も実行しない。
     ''' </summary>
-    Public Function Execute(items As IList(Of RenameItem), journalDirectory As String) As (Count As Integer, JournalPath As String)
-        Dim targets = items.Where(Function(x) x.Status = "変更").ToList()
+    Public Function Execute(items As IList(Of RenameItem), journalDirectory As String,
+                            Optional label As String = "") As (Count As Integer, JournalPath As String)
         If items.Any(Function(x) x.HasError) Then
             Throw New InvalidOperationException("エラーのある項目があるため実行できません。プレビューを確認してください。")
         End If
+        ' プレビュー後に生じた衝突(同名ファイルの出現など)を実行直前に再検出する。
+        Dim rechecked = CreateItems(items.Select(Function(x) x.OldPath).ToList(),
+                                    items.Select(Function(x) x.NewName).ToList())
+        Dim stale = rechecked.Where(Function(x) x.HasError).ToList()
+        If stale.Count > 0 Then
+            Throw New InvalidOperationException(
+                "プレビュー後に状況が変わったため実行を中止しました: " &
+                String.Join("; ", stale.Select(Function(x) x.OldName & " (" & x.Message & ")")))
+        End If
+        Dim targets = items.Where(Function(x) x.Status = "変更").ToList()
         If targets.Count = 0 Then Return (0, "")
         For Each t In targets
             If Not File.Exists(t.OldPath) Then
@@ -263,12 +321,14 @@ Public Module RenameEngine
         Directory.CreateDirectory(journalDirectory)
         Dim journal As New JournalData With {
             .CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
-            .Status = "実行中"}
+            .Status = "実行中",
+            .Label = If(label, "")}
         For Each t In targets
             journal.Entries.Add(New JournalEntry With {.OldPath = t.OldPath, .NewPath = t.NewPath})
         Next
         Dim journalPath = Path.Combine(journalDirectory,
-            "journal-" & DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) & ".json")
+            "journal-" & DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) &
+            "-" & Guid.NewGuid().ToString("N").Substring(0, 8) & ".json")
         SaveJournal(journalPath, journal)
 
         Try
@@ -310,11 +370,42 @@ Public Module RenameEngine
     End Function
 
     Public Function FindLatestJournal(journalDirectory As String) As String
-        If Not Directory.Exists(journalDirectory) Then Return ""
+        Dim list = ListJournals(journalDirectory)
+        Return If(list.Count = 0, "", list(0).Path)
+    End Function
+
+    '''<summary>
+    ''' 保存済みジャーナルを新しい順に返す(リネーム履歴)。
+    ''' 読み取れないジャーナルは状態「読取不可」として含める。
+    '''</summary>
+    Public Function ListJournals(journalDirectory As String) As List(Of JournalInfo)
+        Dim result As New List(Of JournalInfo)
+        If Not Directory.Exists(journalDirectory) Then Return result
         Dim files = Directory.GetFiles(journalDirectory, "journal-*.json")
-        If files.Length = 0 Then Return ""
         Array.Sort(files, StringComparer.OrdinalIgnoreCase)
-        Return files(files.Length - 1)
+        Array.Reverse(files)
+        For Each f In files
+            Try
+                Dim journal = LoadJournal(f)
+                result.Add(New JournalInfo With {
+                    .Path = f,
+                    .CreatedAt = journal.CreatedAt,
+                    .Status = journal.Status,
+                    .Label = If(journal.Label, ""),
+                    .Count = If(journal.Entries Is Nothing, 0, journal.Entries.Count)})
+            Catch
+                result.Add(New JournalInfo With {.Path = f, .Status = "読取不可"})
+            End Try
+        Next
+        Return result
+    End Function
+
+    '''<summary>Undoできる最新のジャーナル(完了状態)のパス。なければ空文字。</summary>
+    Public Function FindLatestUndoableJournal(journalDirectory As String) As String
+        For Each info In ListJournals(journalDirectory)
+            If info.CanUndo Then Return info.Path
+        Next
+        Return ""
     End Function
 
     Public Sub SaveJournal(path As String, journal As JournalData)
