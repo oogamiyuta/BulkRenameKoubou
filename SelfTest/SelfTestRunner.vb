@@ -171,6 +171,97 @@ Public Partial Module SelfTestRunner
         items = RenameEngine.BuildPreview(paths1, New RenameRule())
         Check("規則なしは変更なし", items.All(Function(x) x.Status = "変更なし"))
 
+        ' --- 履歴一覧と選択Undo (hub 88) ---
+        Dim histDir = Path.Combine(work, "history-journals")
+        Dim dirH = Path.Combine(work, "hist")
+        Dim pathsH = MakeFiles(dirH, "h1.txt", "h2.txt")
+        items = RenameEngine.BuildPreview(pathsH, New RenameRule With {.Prefix = "a_"})
+        Dim first = RenameEngine.Execute(items, histDir, "前方 a_")
+        Dim renamedH = Directory.GetFiles(dirH).OrderBy(Function(x) x).ToList()
+        items = RenameEngine.BuildPreview(renamedH, New RenameRule With {.Prefix = "b_"})
+        Dim second = RenameEngine.Execute(items, histDir, "前方 b_")
+        Dim journals = RenameEngine.ListJournals(histDir)
+        Check("履歴一覧は新しい順に2件", journals.Count = 2 AndAlso
+              journals(0).Path = second.JournalPath AndAlso journals(1).Path = first.JournalPath,
+              String.Join(",", journals.Select(Function(x) x.ToString())))
+        Check("履歴に件数と規則要約", journals(0).Count = 2 AndAlso journals(0).Label = "前方 b_" AndAlso
+              journals(0).CanUndo)
+        Check("Undo可能最新は直近", RenameEngine.FindLatestUndoableJournal(histDir) = second.JournalPath)
+        RenameEngine.Undo(second.JournalPath)
+        Check("Undo後は1つ前の履歴がUndo可能最新",
+              RenameEngine.FindLatestUndoableJournal(histDir) = first.JournalPath)
+        Check("Undo済み履歴はCanUndo=False",
+              Not RenameEngine.ListJournals(histDir)(0).CanUndo)
+        RenameEngine.Undo(first.JournalPath)
+        Check("選択した古い履歴もUndoできる", File.Exists(pathsH(0)) AndAlso File.Exists(pathsH(1)))
+        Check("Undo可能履歴なしは空文字", RenameEngine.FindLatestUndoableJournal(histDir) = "")
+        File.WriteAllText(Path.Combine(histDir, "journal-99999999-broken.json"), "{broken")
+        Check("壊れたジャーナルは読取不可で一覧に残る",
+              RenameEngine.ListJournals(histDir).Any(Function(x) x.Status = "読取不可"))
+
+        ' --- 取り込み: ドロップ/引数 (hub 89) ---
+        Dim dirI = Path.Combine(work, "intake")
+        Dim pathsI = MakeFiles(dirI, "i1.txt", "i2.txt")
+        Dim subI = Path.Combine(dirI, "sub")
+        MakeFiles(subI, "i3.txt")
+        Dim classified = PathIntake.Classify({dirI, pathsI(0), pathsI(0).ToUpperInvariant(),
+                                              Path.Combine(work, "ない.txt"), ""})
+        Check("取り込み分類 フォルダ/ファイル/欠落",
+              classified.Folders.Count = 1 AndAlso classified.Files.Count = 1 AndAlso
+              classified.Missing.Count = 1,
+              $"{classified.Folders.Count}/{classified.Files.Count}/{classified.Missing.Count}")
+        Dim expanded = PathIntake.ExpandFiles(classified, False)
+        Check("取り込み展開 重複除去", expanded.Count = 2,
+              String.Join(",", expanded.Select(Function(x) Path.GetFileName(x))))
+        Check("取り込み展開 再帰", PathIntake.ExpandFiles(classified, True).Count = 3)
+        Dim parsed = PathIntake.ParseArguments({"--register-shell", dirI, "--unknown", pathsI(1)})
+        Check("引数解析はパスだけ", parsed.Count = 2 AndAlso parsed(0) = dirI AndAlso parsed(1) = pathsI(1))
+
+        ' --- 右クリックメニュー登録はモックで検証 (hub 89、実レジストリ不変更) ---
+        Dim store As New InMemoryRegistryStore()
+        ShellIntegration.Register(store, "BulkRenameKoubouTest", "テストで開く", "C:\Program Files\app.exe")
+        Check("シェル登録 3か所", store.Count = 9, store.Count.ToString())
+        Check("シェル登録状態", ShellIntegration.IsRegistered(store, "BulkRenameKoubouTest",
+              "C:\Program Files\app.exe"))
+        Check("シェル登録コマンド引用符",
+              store.GetValue("Software\Classes\Directory\Background\shell\BulkRenameKoubouTest\command", "") =
+              ChrW(34) & "C:\Program Files\app.exe" & ChrW(34) & " " & ChrW(34) & "%V" & ChrW(34))
+        ShellIntegration.Register(store, "BulkRenameKoubouTest", "テストで開く", "C:\Program Files\app.exe")
+        Check("シェル再登録は冪等", store.Count = 9)
+        ShellIntegration.Unregister(store, "BulkRenameKoubouTest")
+        Check("シェル解除で全消去", store.Count = 0 AndAlso
+              Not ShellIntegration.IsRegistered(store, "BulkRenameKoubouTest", "C:\Program Files\app.exe"))
+        CheckThrows("不正なメニューキーはエラー",
+                    Sub() ShellIntegration.Register(store, "bad key\x", "x", "C:\app.exe"))
+        Dim regFlag As Boolean
+        Check("シェル引数判定", ShellIntegration.TryParseShellCommand({"--unregister-shell"}, regFlag) AndAlso
+              Not regFlag)
+
+        ' --- プレビュー衝突検出の強化 (hub 90) ---
+        Check("予約名 CON +空白 検出", NameValidation.ValidateNewName("CON .txt").Count > 0)
+        Dim dirC = Path.Combine(work, "case-dup")
+        Dim pathsC = MakeFiles(dirC, "m.txt", "n.txt")
+        items = RenameEngine.CreateItems(pathsC, New List(Of String) From {"Same.txt", "same.TXT"})
+        Check("大小文字だけ違う重複も検出", items.All(Function(x) x.HasError))
+        Directory.CreateDirectory(Path.Combine(dirC, "taken.txt"))
+        items = RenameEngine.CreateItems(pathsC.Take(1).ToList(), New List(Of String) From {"taken.txt"})
+        Check("既存フォルダとの衝突検出", items(0).HasError AndAlso items(0).Message.Contains("既にあります"),
+              items(0).Message)
+        items = RenameEngine.CreateItems(New List(Of String) From {pathsC(0), pathsC(0)},
+                                         New List(Of String) From {"x1.txt", "x2.txt"})
+        Check("対象ファイル重複を検出", items.All(Function(x) x.HasError AndAlso
+              x.Message.Contains("重複")), String.Join(",", items.Select(Function(x) x.Message)))
+        ' プレビュー後に同名ファイルが現れたら実行直前再検証で止まる
+        Dim dirS = Path.Combine(work, "stale")
+        Dim pathsS = MakeFiles(dirS, "s1.txt")
+        items = RenameEngine.BuildPreview(pathsS, New RenameRule With {.Prefix = "new_"})
+        Check("再検証前プレビューは正常", Not items(0).HasError)
+        File.WriteAllText(Path.Combine(dirS, "new_s1.txt"), "other")
+        CheckThrows("実行直前に生じた衝突で中止",
+                    Sub() RenameEngine.Execute(items, Path.Combine(work, "stale-journals")))
+        Check("中止時は元ファイル無変更", File.Exists(pathsS(0)) AndAlso
+              File.ReadAllText(Path.Combine(dirS, "new_s1.txt")) = "other")
+
         ExtraChecks(work)
     End Sub
 

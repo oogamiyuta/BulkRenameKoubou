@@ -21,9 +21,16 @@ Public Class MainForm
     Protected ReadOnly DateFormatCombo As New ComboBox()
     Protected ReadOnly IncludeExtCheck As New CheckBox()
     Protected ReadOnly UndoButton As New Button()
+    Protected ReadOnly JournalCombo As New ComboBox()
+    Protected ReadOnly ShellButton As New Button()
 
     Protected CurrentItems As New List(Of RenameItem)
     Protected LastJournalPath As String = ""
+    ''' <summary>ドロップ/引数で取り込んだ明示的な対象ファイル。空ならフォルダ基準。</summary>
+    Protected IntakeFiles As New List(Of String)
+    Private JournalEntries As New List(Of JournalInfo)
+    Private InitialPaths As String() = Nothing
+    Private SettingFolderText As Boolean = False
 
     Protected Overridable ReadOnly Property EditionTitle As String
         Get
@@ -37,7 +44,8 @@ Public Class MainForm
         End Get
     End Property
 
-    Public Sub New()
+    Public Sub New(Optional initialPaths As String() = Nothing)
+        Me.InitialPaths = initialPaths
         Text = EditionTitle
         Width = 980
         Height = 680
@@ -45,9 +53,92 @@ Public Class MainForm
         StartPosition = FormStartPosition.CenterScreen
         Font = New Drawing.Font("Yu Gothic UI", 9.5F)
         BuildLayout()
-        LastJournalPath = RenameEngine.FindLatestJournal(JournalDirectory)
-        RefreshUndoButton()
+        AllowDrop = True
+        AddHandler DragEnter, AddressOf HandleDragEnter
+        AddHandler DragDrop, AddressOf HandleDragDrop
+        Grid.AllowDrop = True
+        AddHandler Grid.DragEnter, AddressOf HandleDragEnter
+        AddHandler Grid.DragDrop, AddressOf HandleDragDrop
+        FolderBox.AllowDrop = True
+        AddHandler FolderBox.DragEnter, AddressOf HandleDragEnter
+        AddHandler FolderBox.DragDrop, AddressOf HandleDragDrop
+        AddHandler FolderBox.TextChanged, Sub(sender, e)
+                                              If Not SettingFolderText Then IntakeFiles.Clear()
+                                          End Sub
+        RefreshJournalHistory()
+        RefreshShellButton()
+        AddHandler Shown, Sub(sender, e)
+                              If InitialPaths IsNot Nothing AndAlso InitialPaths.Length > 0 Then
+                                  ApplyIntake(InitialPaths)
+                              End If
+                          End Sub
     End Sub
+
+    '''<summary>フォルダ欄をプログラムから設定する(取り込み対象は消さない)。</summary>
+    Protected Sub SetFolderText(folder As String)
+        SettingFolderText = True
+        Try
+            FolderBox.Text = folder
+        Finally
+            SettingFolderText = False
+        End Try
+    End Sub
+
+    Private Sub HandleDragEnter(sender As Object, e As DragEventArgs)
+        If e.Data IsNot Nothing AndAlso e.Data.GetDataPresent(DataFormats.FileDrop) Then
+            e.Effect = DragDropEffects.Copy
+        Else
+            e.Effect = DragDropEffects.None
+        End If
+    End Sub
+
+    Private Sub HandleDragDrop(sender As Object, e As DragEventArgs)
+        If e.Data Is Nothing OrElse Not e.Data.GetDataPresent(DataFormats.FileDrop) Then Return
+        Dim dropped = TryCast(e.Data.GetData(DataFormats.FileDrop), String())
+        If dropped IsNot Nothing AndAlso dropped.Length > 0 Then ApplyIntake(dropped)
+    End Sub
+
+    '''<summary>ドロップ/引数のパスを取り込んでプレビューする。</summary>
+    Protected Sub ApplyIntake(paths As IEnumerable(Of String))
+        Dim result = PathIntake.Classify(paths)
+        If result.Folders.Count = 0 AndAlso result.Files.Count = 0 Then
+            StatusLabel.Text = "取り込めるファイル/フォルダがありませんでした。"
+            Return
+        End If
+        If result.Files.Count = 0 AndAlso HandleDroppedFolders(result.Folders) Then
+            RefreshPreview()
+            Return
+        End If
+        IntakeFiles = PathIntake.ExpandFiles(result, RecursiveForIntake())
+        If result.Folders.Count > 0 Then
+            SetFolderText(result.Folders(0))
+        ElseIf result.Files.Count > 0 Then
+            SetFolderText(Path.GetDirectoryName(result.Files(0)))
+        End If
+        RefreshPreview()
+        If result.Missing.Count > 0 Then
+            StatusLabel.Text &= $" (見つからない {result.Missing.Count} 件を除く)"
+        End If
+    End Sub
+
+    '''<summary>
+    ''' フォルダだけの取り込みを版固有に処理したら True。
+    ''' 無料版はフォルダ欄へ入れる(複数フォルダは全ファイルを対象にする)。
+    '''</summary>
+    Protected Overridable Function HandleDroppedFolders(folders As List(Of String)) As Boolean
+        If folders.Count = 1 Then
+            IntakeFiles.Clear()
+            SetFolderText(folders(0))
+            OnFolderChosen(folders(0))
+            Return True
+        End If
+        Return False
+    End Function
+
+    '''<summary>取り込み展開時にサブフォルダを含めるか(有料版の再帰設定)。</summary>
+    Protected Overridable Function RecursiveForIntake() As Boolean
+        Return False
+    End Function
 
     Private Function MakeLabel(text As String) As Label
         Return New Label With {.Text = text, .AutoSize = True, .Margin = New Padding(3, 6, 3, 3)}
@@ -153,9 +244,18 @@ Public Class MainForm
         AddHandler UndoButton.Click, AddressOf OnUndo
         StatusLabel.AutoSize = True
         StatusLabel.Margin = New Padding(10, 8, 3, 3)
-        StatusLabel.Text = "フォルダを選んで「プレビュー」を押してください。実行前に必ず変更前後を確認できます。"
+        StatusLabel.Text = "フォルダを選ぶか、フォルダ/ファイルをドラッグ&ドロップしてください。実行前に必ず変更前後を確認できます。"
         bottom.Controls.Add(executeBtn)
+        bottom.Controls.Add(MakeLabel("履歴:"))
+        JournalCombo.Width = 300
+        JournalCombo.DropDownStyle = ComboBoxStyle.DropDownList
+        AddHandler JournalCombo.SelectedIndexChanged, Sub(sender, e) RefreshUndoButton()
+        bottom.Controls.Add(JournalCombo)
         bottom.Controls.Add(UndoButton)
+        ShellButton.AutoSize = True
+        ShellButton.Height = 32
+        AddHandler ShellButton.Click, AddressOf OnToggleShell
+        bottom.Controls.Add(ShellButton)
         bottom.Controls.Add(StatusLabel)
         AddExtraBottomControls(bottom)
         root.Controls.Add(bottom, 0, 3)
@@ -182,7 +282,8 @@ Public Class MainForm
         Using dlg As New FolderBrowserDialog()
             dlg.Description = "リネーム対象のフォルダを選んでください"
             If dlg.ShowDialog(Me) = DialogResult.OK Then
-                FolderBox.Text = dlg.SelectedPath
+                IntakeFiles.Clear()
+                SetFolderText(dlg.SelectedPath)
                 OnFolderChosen(dlg.SelectedPath)
                 RefreshPreview()
             End If
@@ -193,6 +294,7 @@ Public Class MainForm
     End Sub
 
     Protected Overridable Function CollectPaths() As List(Of String)
+        If IntakeFiles.Count > 0 Then Return New List(Of String)(IntakeFiles)
         Return RenameEngine.ListFiles(FolderBox.Text.Trim(), False)
     End Function
 
@@ -278,9 +380,9 @@ Public Class MainForm
             "実行の確認", MessageBoxButtons.YesNo, MessageBoxIcon.Question)
         If answer <> DialogResult.Yes Then Return
         Try
-            Dim result = RenameEngine.Execute(CurrentItems, JournalDirectory)
+            Dim result = RenameEngine.Execute(CurrentItems, JournalDirectory, DescribeCurrentRule())
             LastJournalPath = result.JournalPath
-            RefreshUndoButton()
+            RefreshJournalHistory()
             OnExecuted(BuildRuleFromUi())
             StatusLabel.Text = $"{result.Count} 件を変更しました。ジャーナル: {result.JournalPath}"
             RefreshPreview()
@@ -292,31 +394,87 @@ Public Class MainForm
     Protected Overridable Sub OnExecuted(rule As RenameRule)
     End Sub
 
+    '''<summary>履歴表示用の規則要約。有料版は正規表現なども含めて上書きする。</summary>
+    Protected Overridable Function DescribeCurrentRule() As String
+        Dim rule = BuildRuleFromUi()
+        Dim parts As New List(Of String)
+        If rule.ReplaceFrom <> "" Then parts.Add($"置換 {rule.ReplaceFrom} → {rule.ReplaceTo}")
+        If rule.Prefix <> "" Then parts.Add("前方 " & rule.Prefix)
+        If rule.Suffix <> "" Then parts.Add("後方 " & rule.Suffix)
+        If rule.UseSequence Then parts.Add($"連番 {rule.SequenceStart}から{rule.SequenceDigits}桁")
+        If rule.UseDate Then parts.Add("日付 " & rule.DateFormat)
+        If parts.Count = 0 Then parts.Add("(規則なし)")
+        Return String.Join(" / ", parts)
+    End Function
+
+    Private Function SelectedJournal() As JournalInfo
+        Dim index = JournalCombo.SelectedIndex
+        If index >= 0 AndAlso index < JournalEntries.Count Then Return JournalEntries(index)
+        Return Nothing
+    End Function
+
     Private Sub OnUndo(sender As Object, e As EventArgs)
-        If String.IsNullOrEmpty(LastJournalPath) Then Return
-        Dim answer = MessageBox.Show("直前の変更を元に戻しますか?", "確認",
+        Dim selected = SelectedJournal()
+        Dim journalPath = If(selected IsNot Nothing AndAlso selected.CanUndo,
+                             selected.Path, LastJournalPath)
+        If String.IsNullOrEmpty(journalPath) Then Return
+        Dim answer = MessageBox.Show("選択した履歴の変更を元に戻しますか?", "確認",
                                      MessageBoxButtons.YesNo, MessageBoxIcon.Question)
         If answer <> DialogResult.Yes Then Return
         Try
-            Dim count = RenameEngine.Undo(LastJournalPath)
+            Dim count = RenameEngine.Undo(journalPath)
             StatusLabel.Text = $"{count} 件を元に戻しました。"
-            LastJournalPath = RenameEngine.FindLatestJournal(JournalDirectory)
-            RefreshUndoButton()
+            RefreshJournalHistory()
             RefreshPreview()
         Catch ex As Exception
             MessageBox.Show(ex.Message, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error)
         End Try
     End Sub
 
+    '''<summary>保存済み履歴(ジャーナル)を一覧へ読み直し、Undoできる最新を選ぶ。</summary>
+    Protected Sub RefreshJournalHistory()
+        JournalEntries = RenameEngine.ListJournals(JournalDirectory)
+        JournalCombo.Items.Clear()
+        For Each entry In JournalEntries
+            JournalCombo.Items.Add(entry.ToString())
+        Next
+        Dim selectIndex = JournalEntries.FindIndex(Function(x) x.CanUndo)
+        If selectIndex < 0 AndAlso JournalEntries.Count > 0 Then selectIndex = 0
+        If selectIndex >= 0 Then JournalCombo.SelectedIndex = selectIndex
+        LastJournalPath = RenameEngine.FindLatestUndoableJournal(JournalDirectory)
+        RefreshUndoButton()
+    End Sub
+
     Private Sub RefreshUndoButton()
-        Dim enabled = False
-        If Not String.IsNullOrEmpty(LastJournalPath) AndAlso File.Exists(LastJournalPath) Then
-            Try
-                enabled = RenameEngine.LoadJournal(LastJournalPath).Status = "完了"
-            Catch
-                enabled = False
-            End Try
-        End If
-        UndoButton.Enabled = enabled
+        Dim selected = SelectedJournal()
+        UndoButton.Enabled = (selected IsNot Nothing AndAlso selected.CanUndo) OrElse
+                             Not String.IsNullOrEmpty(LastJournalPath)
+    End Sub
+
+    Private Sub RefreshShellButton()
+        Try
+            Dim registered = ShellIntegration.IsRegistered(
+                New WindowsRegistryStore(), EditionInfo.ShellMenuKey, Environment.ProcessPath)
+            ShellButton.Text = If(registered, "右クリックメニューを解除", "右クリックメニューに登録")
+        Catch
+            ShellButton.Text = "右クリックメニューに登録"
+        End Try
+    End Sub
+
+    Private Sub OnToggleShell(sender As Object, e As EventArgs)
+        Try
+            Dim store As IRegistryStore = New WindowsRegistryStore()
+            If ShellIntegration.IsRegistered(store, EditionInfo.ShellMenuKey, Environment.ProcessPath) Then
+                ShellIntegration.Unregister(store, EditionInfo.ShellMenuKey)
+                StatusLabel.Text = "エクスプローラーの右クリックメニューから解除しました。"
+            Else
+                ShellIntegration.Register(store, EditionInfo.ShellMenuKey,
+                                          EditionInfo.ShellMenuLabel, Environment.ProcessPath)
+                StatusLabel.Text = "エクスプローラーの右クリックメニューに登録しました(ファイル/フォルダ/フォルダ背景)。"
+            End If
+            RefreshShellButton()
+        Catch ex As Exception
+            MessageBox.Show(ex.Message, "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
     End Sub
 End Class
